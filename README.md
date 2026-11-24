@@ -1,0 +1,1 @@
+This is the TCP lite network, which will send TCP packets over a mininet network that we emulate. It implements part of RFC 793. Written in C by Andrew Chung for CSEE 4119, Computer Networks for Fall 2026 at Columbia.
