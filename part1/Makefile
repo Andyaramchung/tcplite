@@ -1,0 +1,15 @@
+CC = gcc
+CFLAGS = -Wall -Wextra -std=c2x -g
+
+all: sender receiver
+
+sender: sender.c
+	$(CC) $(CFLAGS) sender.c -o sender
+
+receiver: receiver.c
+	$(CC) $(CFLAGS) receiver.c -o receiver
+
+clean:
+	rm -f sender receiver
+
+.PHONY: all clean

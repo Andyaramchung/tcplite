@@ -1,0 +1,119 @@
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+
+#include "common.h"
+
+#define SERVER_IP "10.0.0.2"
+
+int main()
+{
+    int sockfd;
+    struct sockaddr_in server_addr;
+    uint8_t buffer[BUFFER_SIZE];
+
+    tcp_header_t header;
+    ssize_t n;
+
+    struct timeval timeout = {10, 0};
+
+    sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if(sockfd < 0)
+    {
+        perror("socket");
+        return 1;
+    }
+
+    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO,
+               &timeout, sizeof(timeout));
+
+    memset(&server_addr, 0, sizeof(server_addr));
+
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(PORT);
+
+    if(inet_pton(AF_INET, SERVER_IP, &server_addr.sin_addr) <= 0)
+    {
+        perror("inet_pton");
+        close(sockfd);
+        return 1;
+    }
+
+    memset(&header, 0, sizeof(header));
+
+    header.seq_num = INITIAL_SEQ;
+    header.offset_flags = (5 << 12) | TCP_SYN;
+
+    serialize_packet(buffer, &header);
+
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (struct sockaddr *)&server_addr,
+              sizeof(server_addr)) < 0)
+    {
+        perror("sendto");
+        close(sockfd);
+        return 1;
+    }
+
+    printf("SYN sent: SEQ=%u\n", header.seq_num);
+
+    n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
+
+    if(n < 0)
+    {
+        perror("recvfrom");
+        close(sockfd);
+        return 1;
+    }
+
+    if(deserialize_packet(buffer, n, &header) < 0)
+    {
+        printf("Invalid packet received.\n");
+        close(sockfd);
+        return 1;
+    }
+
+    if((header.offset_flags & 0x003F) != (TCP_SYN | TCP_ACK) ||
+       header.ack_num != INITIAL_SEQ + 1)
+    {
+        printf("Invalid SYN-ACK received.\n");
+        close(sockfd);
+        return 1;
+    }
+
+    printf("SYN-ACK received: SEQ=%u ACK=%u\n",
+           header.seq_num, header.ack_num);
+
+    memset(&header, 0, sizeof(header));
+
+    header.seq_num = INITIAL_SEQ + 1;
+    header.ack_num = INITIAL_ACK + 1;
+    header.offset_flags = (5 << 12) | TCP_ACK;
+
+    serialize_packet(buffer, &header);
+
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (struct sockaddr *)&server_addr,
+              sizeof(server_addr)) < 0)
+    {
+        perror("sendto");
+        close(sockfd);
+        return 1;
+    }
+
+    printf("ACK sent: SEQ=%u ACK=%u\n",
+           header.seq_num, header.ack_num);
+
+    printf("Connection established.\n");
+
+    close(sockfd);
+    return 0;
+}
