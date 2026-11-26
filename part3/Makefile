@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -std=c2x -g
+CFLAGS = -Wall -Wextra -std=c2x
 
 all: sender receiver
 
