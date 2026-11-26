@@ -8,6 +8,7 @@
 
 #define HEADER_SIZE 16
 #define BUFFER_SIZE 1024
+#define MAX_PAYLOAD (BUFFER_SIZE - HEADER_SIZE)
 
 #define TCP_SYN 0x02
 #define TCP_ACK 0x10
