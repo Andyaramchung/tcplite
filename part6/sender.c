@@ -33,6 +33,10 @@ static pthread_cond_t timer_cond;
 static pthread_cond_t timer_drained;
 static size_t pending_timers = 0;
 static pthread_t timer_thread;
+static int timer_started = 0;
+static int timer_stop = 0;
+static int timer_cond_ready = 0;
+static int timer_drained_ready = 0;
 
 static void add_ns(struct timespec *time, long ns)
 {
@@ -56,10 +60,13 @@ static void *timer_worker(void *arg)
 
     pthread_mutex_lock(&timer_mutex);
 
-    while(1)
+    while(!timer_stop)
     {
-        while(timer_head == NULL)
+        while(timer_head == NULL && !timer_stop)
             pthread_cond_wait(&timer_cond, &timer_mutex);
+
+        if(timer_stop)
+            break;
 
         result = pthread_cond_timedwait(
             &timer_cond,
@@ -92,6 +99,19 @@ static void *timer_worker(void *arg)
             pthread_cond_broadcast(&timer_drained);
     }
 
+    while(timer_head != NULL)
+    {
+        entry = timer_head;
+        timer_head = entry->next;
+        free(entry);
+    }
+
+    timer_tail = NULL;
+    pending_timers = 0;
+    pthread_cond_broadcast(&timer_drained);
+
+    pthread_mutex_unlock(&timer_mutex);
+
     return NULL;
 }
 
@@ -121,21 +141,32 @@ static int timer_init(void)
         return -1;
     }
 
+    timer_cond_ready = 1;
+
     result = pthread_cond_init(&timer_drained, &attr);
     pthread_condattr_destroy(&attr);
 
     if(result != 0)
+    {
+        pthread_cond_destroy(&timer_cond);
+        timer_cond_ready = 0;
         return -1;
+    }
+
+    timer_drained_ready = 1;
 
     result = pthread_create(&timer_thread, NULL, timer_worker, NULL);
 
     if(result != 0)
+    {
+        pthread_cond_destroy(&timer_drained);
+        pthread_cond_destroy(&timer_cond);
+        timer_drained_ready = 0;
+        timer_cond_ready = 0;
         return -1;
+    }
 
-    result = pthread_detach(timer_thread);
-
-    if(result != 0)
-        return -1;
+    timer_started = 1;
 
     return 0;
 }
@@ -160,6 +191,13 @@ static int record_packet(uint32_t seq_num)
     entry->next = NULL;
 
     pthread_mutex_lock(&timer_mutex);
+
+    if(timer_stop)
+    {
+        pthread_mutex_unlock(&timer_mutex);
+        free(entry);
+        return -1;
+    }
 
     if(timer_tail == NULL)
     {
@@ -189,17 +227,44 @@ static void timer_wait_all(void)
     pthread_mutex_unlock(&timer_mutex);
 }
 
+static void timer_shutdown(void)
+{
+    if(timer_started)
+    {
+        pthread_mutex_lock(&timer_mutex);
+        timer_stop = 1;
+        pthread_cond_signal(&timer_cond);
+        pthread_mutex_unlock(&timer_mutex);
+
+        pthread_join(timer_thread, NULL);
+        timer_started = 0;
+    }
+
+    if(timer_drained_ready)
+    {
+        pthread_cond_destroy(&timer_drained);
+        timer_drained_ready = 0;
+    }
+
+    if(timer_cond_ready)
+    {
+        pthread_cond_destroy(&timer_cond);
+        timer_cond_ready = 0;
+    }
+}
+
 int main(int argc, char *argv[])
 {
-    int sockfd;
-    FILE *input;
+    int sockfd = -1;
+    FILE *input = NULL;
+    int status = 1;
     struct sockaddr_in server_addr;
     uint8_t buffer[BUFFER_SIZE];
     tcp_header_t header;
     ssize_t n;
     uint32_t seq_num;
     struct timeval timeout = {10, 0};
-    uint8_t *file_data;
+    uint8_t *file_data = NULL;
     long file_len;
     size_t file_size;
     size_t base_offset;
@@ -211,7 +276,7 @@ int main(int argc, char *argv[])
     if(argc != 2)
     {
         fprintf(stderr, "Usage: %s <input_file>\n", argv[0]);
-        return 1;
+        goto cleanup;
     }
 
     input = fopen(argv[1], "rb");
@@ -219,7 +284,7 @@ int main(int argc, char *argv[])
     if(input == NULL)
     {
         perror("fopen");
-        return 1;
+        goto cleanup;
     }
 
     sockfd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -227,17 +292,14 @@ int main(int argc, char *argv[])
     if(sockfd < 0)
     {
         perror("socket");
-        fclose(input);
-        return 1;
+        goto cleanup;
     }
 
     if(setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO,
                   &timeout, sizeof(timeout)) < 0)
     {
         perror("setsockopt");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     memset(&server_addr, 0, sizeof(server_addr));
@@ -248,9 +310,7 @@ int main(int argc, char *argv[])
     if(inet_pton(AF_INET, SERVER_IP, &server_addr.sin_addr) <= 0)
     {
         perror("inet_pton");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     memset(&header, 0, sizeof(header));
@@ -263,9 +323,7 @@ int main(int argc, char *argv[])
     if(timer_init() < 0)
     {
         fprintf(stderr, "Failed to initialize timer.\n");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(sendto(sockfd, buffer, HEADER_SIZE, 0,
@@ -273,16 +331,13 @@ int main(int argc, char *argv[])
               sizeof(server_addr)) < 0)
     {
         perror("sendto");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(record_packet(header.seq_num) < 0)
     {
         fprintf(stderr, "Failed to record packet timer.\n");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(DEBUG)
@@ -293,9 +348,7 @@ int main(int argc, char *argv[])
     if(n < 0)
     {
         perror("recvfrom");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(deserialize_packet(buffer, n, &header) < 0 ||
@@ -303,9 +356,7 @@ int main(int argc, char *argv[])
        header.ack_num != INITIAL_SEQ + 1)
     {
         printf("Invalid SYN-ACK received.\n");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(DEBUG)
@@ -325,16 +376,13 @@ int main(int argc, char *argv[])
               sizeof(server_addr)) < 0)
     {
         perror("sendto");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(record_packet(header.seq_num) < 0)
     {
         fprintf(stderr, "Failed to record packet timer.\n");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(DEBUG)
@@ -348,9 +396,7 @@ int main(int argc, char *argv[])
     if(fseek(input, 0, SEEK_END) != 0)
     {
         perror("fseek");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     file_len = ftell(input);
@@ -358,9 +404,7 @@ int main(int argc, char *argv[])
     if(file_len < 0)
     {
         perror("ftell");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     file_size = (size_t)file_len;
@@ -372,21 +416,17 @@ int main(int argc, char *argv[])
     if(file_data == NULL)
     {
         perror("malloc");
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(fread(file_data, 1, file_size, input) != file_size)
     {
         perror("fread");
-        free(file_data);
-        fclose(input);
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     fclose(input);
+    input = NULL;
 
     if(DEBUG)
         printf("File size: %zu bytes\n", file_size);
@@ -421,17 +461,13 @@ int main(int argc, char *argv[])
                      sizeof(server_addr)) < 0)
             {
                 perror("sendto");
-                free(file_data);
-                close(sockfd);
-                return 1;
+                                goto cleanup;
             }
 
             if(record_packet(header.seq_num) < 0)
             {
                 fprintf(stderr, "Failed to record packet timer.\n");
-                free(file_data);
-                close(sockfd);
-                return 1;
+                                goto cleanup;
             }
 
             if(DEBUG)
@@ -446,18 +482,14 @@ int main(int argc, char *argv[])
         if(n < 0)
         {
             perror("recvfrom");
-            free(file_data);
-            close(sockfd);
-            return 1;
+                    goto cleanup;
         }
 
         if(deserialize_packet(buffer, n, &header) < 0 ||
            (header.offset_flags & 0x003F) != TCP_ACK)
         {
             printf("Invalid ACK received.\n");
-            free(file_data);
-            close(sockfd);
-            return 1;
+                    goto cleanup;
         }
 
         ack_num = header.ack_num;
@@ -468,9 +500,7 @@ int main(int argc, char *argv[])
         if(ack_num > data_start + next_offset)
         {
             printf("ACK beyond sent data: %u\n", ack_num);
-            free(file_data);
-            close(sockfd);
-            return 1;
+                    goto cleanup;
         }
 
         base_offset = ack_num - data_start;
@@ -483,6 +513,7 @@ int main(int argc, char *argv[])
     seq_num = data_start + file_size;
 
     free(file_data);
+    file_data = NULL;
 
     if(DEBUG)
         printf("File transmission complete.\n");
@@ -500,14 +531,12 @@ int main(int argc, char *argv[])
               sizeof(server_addr)) < 0)
     {
         perror("sendto");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(record_packet(header.seq_num) < 0)
     {
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(DEBUG)
@@ -518,8 +547,7 @@ int main(int argc, char *argv[])
     if(n < 0)
     {
         perror("recvfrom");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(deserialize_packet(buffer, n, &header) < 0 ||
@@ -527,8 +555,7 @@ int main(int argc, char *argv[])
        header.ack_num != seq_num + 1)
     {
         printf("Invalid ACK received.\n");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(DEBUG)
@@ -540,8 +567,7 @@ int main(int argc, char *argv[])
     if(n < 0)
     {
         perror("recvfrom");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(deserialize_packet(buffer, n, &header) < 0 ||
@@ -549,8 +575,7 @@ int main(int argc, char *argv[])
        header.seq_num != INITIAL_ACK + 1)
     {
         printf("Invalid FIN received.\n");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(DEBUG)
@@ -569,14 +594,12 @@ int main(int argc, char *argv[])
               sizeof(server_addr)) < 0)
     {
         perror("sendto");
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(record_packet(header.seq_num) < 0)
     {
-        close(sockfd);
-        return 1;
+        goto cleanup;
     }
 
     if(DEBUG)
@@ -586,7 +609,17 @@ int main(int argc, char *argv[])
     printf("Connection closed.\n");
 
     timer_wait_all();
+    status = 0;
 
-    close(sockfd);
-    return 0;
+cleanup:
+    timer_shutdown();
+    free(file_data);
+
+    if(input != NULL)
+        fclose(input);
+
+    if(sockfd >= 0)
+        close(sockfd);
+
+    return status;
 }
