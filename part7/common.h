@@ -23,7 +23,7 @@
 #define INITIAL_SEQ 100
 #define INITIAL_ACK 200
 
-#define DEBUG 0
+#define DEBUG 1
 
 typedef struct
 {

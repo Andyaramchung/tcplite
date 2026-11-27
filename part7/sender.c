@@ -8,39 +8,19 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <pthread.h>
+#include <poll.h>
 #include <time.h>
 #include <errno.h>
 
 #include "common.h"
 
-#define SERVER_IP "10.0.0.2"
+#define GBN_TIMEOUT_MS 1500
+#define NS_PER_MS 1000000L
 
-
-#define TIMER_DELAY_NS 500000000L
-
-typedef struct timer_entry
+static void add_ms(struct timespec *time, long ms)
 {
-    struct timespec deadline;
-    uint32_t seq_num;
-    struct timer_entry *next;
-} timer_entry_t;
-
-static timer_entry_t *timer_head = NULL;
-static timer_entry_t *timer_tail = NULL;
-static pthread_mutex_t timer_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t timer_cond;
-static pthread_cond_t timer_drained;
-static size_t pending_timers = 0;
-static pthread_t timer_thread;
-static int timer_started = 0;
-static int timer_stop = 0;
-static int timer_cond_ready = 0;
-static int timer_drained_ready = 0;
-
-static void add_ns(struct timespec *time, long ns)
-{
-    time->tv_nsec += ns;
+    time->tv_sec += ms / 1000;
+    time->tv_nsec += (ms % 1000) * NS_PER_MS;
 
     if(time->tv_nsec >= 1000000000L)
     {
@@ -49,208 +29,149 @@ static void add_ns(struct timespec *time, long ns)
     }
 }
 
-static void *timer_worker(void *arg)
+static int time_remaining_ms(const struct timespec *deadline)
 {
-    char message[64];
-    timer_entry_t *entry;
-    int result;
-    int length;
+    struct timespec now;
+    long long ns;
 
-    (void)arg;
+    if(clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+        return -1;
 
-    pthread_mutex_lock(&timer_mutex);
+    ns = ((long long)deadline->tv_sec - now.tv_sec) * 1000000000LL;
+    ns += deadline->tv_nsec - now.tv_nsec;
 
-    while(!timer_stop)
-    {
-        while(timer_head == NULL && !timer_stop)
-            pthread_cond_wait(&timer_cond, &timer_mutex);
+    if(ns <= 0)
+        return 0;
 
-        if(timer_stop)
-            break;
-
-        result = pthread_cond_timedwait(
-            &timer_cond,
-            &timer_mutex,
-            &timer_head->deadline);
-
-        if(result != ETIMEDOUT)
-            continue;
-
-        entry = timer_head;
-        timer_head = entry->next;
-
-        if(timer_head == NULL)
-            timer_tail = NULL;
-
-        pthread_mutex_unlock(&timer_mutex);
-
-        length = snprintf(message, sizeof(message),
-                          "Timer expired: SEQ=%u\n", entry->seq_num);
-
-        if(length > 0)
-            write(STDOUT_FILENO, message, (size_t)length);
-
-        free(entry);
-
-        pthread_mutex_lock(&timer_mutex);
-        pending_timers--;
-
-        if(pending_timers == 0)
-            pthread_cond_broadcast(&timer_drained);
-    }
-
-    while(timer_head != NULL)
-    {
-        entry = timer_head;
-        timer_head = entry->next;
-        free(entry);
-    }
-
-    timer_tail = NULL;
-    pending_timers = 0;
-    pthread_cond_broadcast(&timer_drained);
-
-    pthread_mutex_unlock(&timer_mutex);
-
-    return NULL;
+    return (int)((ns + NS_PER_MS - 1) / NS_PER_MS);
 }
 
-static int timer_init(void)
+static int send_handshake_ack(int sockfd,
+                              const struct sockaddr_in *server_addr)
 {
-    pthread_condattr_t attr;
-    int result;
+    uint8_t buffer[HEADER_SIZE];
+    tcp_header_t header;
 
-    result = pthread_condattr_init(&attr);
+    memset(&header, 0, sizeof(header));
+    header.seq_num = INITIAL_SEQ + 1;
+    header.ack_num = INITIAL_ACK + 1;
+    header.offset_flags = (5 << 12) | TCP_ACK;
+    serialize_packet(buffer, &header);
 
-    if(result != 0)
-        return -1;
-
-    result = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-
-    if(result != 0)
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (const struct sockaddr *)server_addr,
+              sizeof(*server_addr)) < 0)
     {
-        pthread_condattr_destroy(&attr);
+        perror("sendto");
         return -1;
     }
-
-    result = pthread_cond_init(&timer_cond, &attr);
-
-    if(result != 0)
-    {
-        pthread_condattr_destroy(&attr);
-        return -1;
-    }
-
-    timer_cond_ready = 1;
-
-    result = pthread_cond_init(&timer_drained, &attr);
-    pthread_condattr_destroy(&attr);
-
-    if(result != 0)
-    {
-        pthread_cond_destroy(&timer_cond);
-        timer_cond_ready = 0;
-        return -1;
-    }
-
-    timer_drained_ready = 1;
-
-    result = pthread_create(&timer_thread, NULL, timer_worker, NULL);
-
-    if(result != 0)
-    {
-        pthread_cond_destroy(&timer_drained);
-        pthread_cond_destroy(&timer_cond);
-        timer_drained_ready = 0;
-        timer_cond_ready = 0;
-        return -1;
-    }
-
-    timer_started = 1;
 
     return 0;
 }
 
-static int record_packet(uint32_t seq_num)
+static int send_fin_packet(int sockfd,
+                           const struct sockaddr_in *server_addr,
+                           uint32_t seq_num)
 {
-    timer_entry_t *entry;
+    uint8_t buffer[HEADER_SIZE];
+    tcp_header_t header;
 
-    entry = malloc(sizeof(*entry));
+    memset(&header, 0, sizeof(header));
+    header.seq_num = seq_num;
+    header.ack_num = INITIAL_ACK + 1;
+    header.offset_flags = (5 << 12) | TCP_FIN;
+    serialize_packet(buffer, &header);
 
-    if(entry == NULL)
-        return -1;
-
-    if(clock_gettime(CLOCK_MONOTONIC, &entry->deadline) < 0)
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (const struct sockaddr *)server_addr,
+              sizeof(*server_addr)) < 0)
     {
-        free(entry);
-        return -1;
-    }
-
-    add_ns(&entry->deadline, TIMER_DELAY_NS);
-    entry->seq_num = seq_num;
-    entry->next = NULL;
-
-    pthread_mutex_lock(&timer_mutex);
-
-    if(timer_stop)
-    {
-        pthread_mutex_unlock(&timer_mutex);
-        free(entry);
+        perror("sendto");
         return -1;
     }
 
-    if(timer_tail == NULL)
-    {
-        timer_head = entry;
-        timer_tail = entry;
-    }
-    else
-    {
-        timer_tail->next = entry;
-        timer_tail = entry;
-    }
-
-    pending_timers++;
-    pthread_cond_signal(&timer_cond);
-    pthread_mutex_unlock(&timer_mutex);
+    if(DEBUG)
+        printf("FIN sent: SEQ=%u\n", header.seq_num);
 
     return 0;
 }
 
-static void timer_wait_all(void)
+static int is_duplicate_syn_ack(const tcp_header_t *header)
 {
-    pthread_mutex_lock(&timer_mutex);
-
-    while(pending_timers > 0)
-        pthread_cond_wait(&timer_drained, &timer_mutex);
-
-    pthread_mutex_unlock(&timer_mutex);
+    return (header->offset_flags & 0x003F) == (TCP_SYN | TCP_ACK) &&
+           header->seq_num == INITIAL_ACK &&
+           header->ack_num == INITIAL_SEQ + 1;
 }
 
-static void timer_shutdown(void)
+static int is_handshake_confirmation(const tcp_header_t *header)
 {
-    if(timer_started)
-    {
-        pthread_mutex_lock(&timer_mutex);
-        timer_stop = 1;
-        pthread_cond_signal(&timer_cond);
-        pthread_mutex_unlock(&timer_mutex);
+    return (header->offset_flags & 0x003F) == TCP_ACK &&
+           header->seq_num == INITIAL_ACK + 1 &&
+           header->ack_num == INITIAL_SEQ + 1;
+}
 
-        pthread_join(timer_thread, NULL);
-        timer_started = 0;
+static int send_data_packet(
+    int sockfd,
+    const struct sockaddr_in *server_addr,
+    const uint8_t *file_data,
+    size_t offset,
+    size_t length,
+    uint32_t data_start)
+{
+    uint8_t buffer[BUFFER_SIZE];
+    tcp_header_t header;
+
+    memset(&header, 0, sizeof(header));
+
+    header.seq_num = data_start + (uint32_t)offset;
+    header.ack_num = INITIAL_ACK + 1;
+    header.offset_flags = (5 << 12);
+
+    memcpy(buffer + HEADER_SIZE, file_data + offset, length);
+    serialize_packet(buffer, &header);
+
+    if(sendto(sockfd, buffer, HEADER_SIZE + length, 0,
+              (const struct sockaddr *)server_addr,
+              sizeof(*server_addr)) < 0)
+    {
+        perror("sendto");
+        return -1;
     }
 
-    if(timer_drained_ready)
+    if(DEBUG)
+        printf("Data sent: SEQ=%u LEN=%zu\n",
+               header.seq_num, length);
+
+    return 0;
+}
+
+static int retransmit_window(
+    int sockfd,
+    const struct sockaddr_in *server_addr,
+    const uint8_t *file_data,
+    size_t base_offset,
+    size_t next_offset,
+    uint32_t data_start,
+    size_t file_size)
+{
+    size_t offset;
+    size_t length;
+
+    printf("Timeout: retransmitting outstanding data\n");
+
+    for(offset = base_offset; offset < next_offset; offset += length)
     {
-        pthread_cond_destroy(&timer_drained);
-        timer_drained_ready = 0;
+        length = file_size - offset;
+
+        if(length > MSS)
+            length = MSS;
+
+        if(send_data_packet(sockfd, server_addr, file_data,
+                           offset, length, data_start) < 0)
+            return -1;
     }
 
-    if(timer_cond_ready)
-    {
-        pthread_cond_destroy(&timer_cond);
-        timer_cond_ready = 0;
-    }
+    return 0;
 }
 
 int main(int argc, char *argv[])
@@ -264,6 +185,7 @@ int main(int argc, char *argv[])
     ssize_t n;
     uint32_t seq_num;
     struct timeval timeout = {10, 0};
+    struct timeval handshake_timeout = {1, 0};
     uint8_t *file_data = NULL;
     long file_len;
     size_t file_size;
@@ -272,14 +194,20 @@ int main(int argc, char *argv[])
     size_t chunk_len;
     uint32_t data_start;
     uint32_t ack_num;
+    struct pollfd pfd;
+    struct timespec deadline;
+    int poll_result;
+    int remaining_ms;
+    int server_fin_received = 0;
 
-    if(argc != 2)
+    if(argc != 3)
     {
-        fprintf(stderr, "Usage: %s <input_file>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <destination_ip> <input_file>\n",
+                argv[0]);
         goto cleanup;
     }
 
-    input = fopen(argv[1], "rb");
+    input = fopen(argv[2], "rb");
 
     if(input == NULL)
     {
@@ -296,102 +224,122 @@ int main(int argc, char *argv[])
     }
 
     if(setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO,
-                  &timeout, sizeof(timeout)) < 0)
+                  &handshake_timeout, sizeof(handshake_timeout)) < 0)
     {
         perror("setsockopt");
         goto cleanup;
     }
 
     memset(&server_addr, 0, sizeof(server_addr));
-
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(PORT);
 
-    if(inet_pton(AF_INET, SERVER_IP, &server_addr.sin_addr) <= 0)
+    if(inet_pton(AF_INET, argv[1], &server_addr.sin_addr) != 1)
     {
-        perror("inet_pton");
+        fprintf(stderr, "Invalid destination IP address.\n");
         goto cleanup;
     }
 
     memset(&header, 0, sizeof(header));
-
     header.seq_num = INITIAL_SEQ;
     header.offset_flags = (5 << 12) | TCP_SYN;
-
     serialize_packet(buffer, &header);
 
-    if(timer_init() < 0)
+    for(;;)
     {
-        fprintf(stderr, "Failed to initialize timer.\n");
-        goto cleanup;
+        if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+                  (struct sockaddr *)&server_addr,
+                  sizeof(server_addr)) < 0)
+        {
+            perror("sendto");
+            goto cleanup;
+        }
+
+        if(DEBUG)
+            printf("SYN sent: SEQ=%u\n", header.seq_num);
+
+        for(;;)
+        {
+            n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
+
+            if(n < 0)
+            {
+                if(errno == EINTR)
+                    continue;
+
+                if(errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+
+                perror("recvfrom");
+                goto cleanup;
+            }
+
+            if(deserialize_packet(buffer, n, &header) == 0 &&
+               (header.offset_flags & 0x003F) == (TCP_SYN | TCP_ACK) &&
+               header.seq_num == INITIAL_ACK &&
+               header.ack_num == INITIAL_SEQ + 1)
+                goto syn_ack_received;
+
+            if(DEBUG)
+                printf("Ignoring invalid SYN-ACK packet.\n");
+        }
     }
 
-    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
-              (struct sockaddr *)&server_addr,
-              sizeof(server_addr)) < 0)
-    {
-        perror("sendto");
+syn_ack_received:
+    if(send_handshake_ack(sockfd, &server_addr) < 0)
         goto cleanup;
-    }
-
-    if(record_packet(header.seq_num) < 0)
-    {
-        fprintf(stderr, "Failed to record packet timer.\n");
-        goto cleanup;
-    }
-
-    if(DEBUG)
-        printf("SYN sent: SEQ=%u\n", header.seq_num);
-
-    n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
-
-    if(n < 0)
-    {
-        perror("recvfrom");
-        goto cleanup;
-    }
-
-    if(deserialize_packet(buffer, n, &header) < 0 ||
-       (header.offset_flags & 0x003F) != (TCP_SYN | TCP_ACK) ||
-       header.ack_num != INITIAL_SEQ + 1)
-    {
-        printf("Invalid SYN-ACK received.\n");
-        goto cleanup;
-    }
-
-    if(DEBUG)
-        printf("SYN-ACK received: SEQ=%u ACK=%u\n",
-               header.seq_num, header.ack_num);
-
-    memset(&header, 0, sizeof(header));
-
-    header.seq_num = INITIAL_SEQ + 1;
-    header.ack_num = INITIAL_ACK + 1;
-    header.offset_flags = (5 << 12) | TCP_ACK;
-
-    serialize_packet(buffer, &header);
-
-    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
-              (struct sockaddr *)&server_addr,
-              sizeof(server_addr)) < 0)
-    {
-        perror("sendto");
-        goto cleanup;
-    }
-
-    if(record_packet(header.seq_num) < 0)
-    {
-        fprintf(stderr, "Failed to record packet timer.\n");
-        goto cleanup;
-    }
 
     if(DEBUG)
         printf("ACK sent: SEQ=%u ACK=%u\n",
-               header.seq_num, header.ack_num);
+               INITIAL_SEQ + 1, INITIAL_ACK + 1);
+
+    for(;;)
+    {
+        n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
+
+        if(n < 0)
+        {
+            if(errno == EINTR)
+                continue;
+
+            if(errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                if(send_handshake_ack(sockfd, &server_addr) < 0)
+                    goto cleanup;
+
+                continue;
+            }
+
+            perror("recvfrom");
+            goto cleanup;
+        }
+
+        if(deserialize_packet(buffer, n, &header) < 0)
+            continue;
+
+        if(is_duplicate_syn_ack(&header))
+        {
+            if(send_handshake_ack(sockfd, &server_addr) < 0)
+                goto cleanup;
+
+            continue;
+        }
+
+        if(is_handshake_confirmation(&header))
+            break;
+
+        if(DEBUG)
+            printf("Ignoring invalid handshake confirmation.\n");
+    }
 
     printf("Connection established.\n");
 
-    seq_num = INITIAL_SEQ + 1;
+    if(setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO,
+                  &timeout, sizeof(timeout)) < 0)
+    {
+        perror("setsockopt");
+        goto cleanup;
+    }
 
     if(fseek(input, 0, SEEK_END) != 0)
     {
@@ -408,7 +356,6 @@ int main(int argc, char *argv[])
     }
 
     file_size = (size_t)file_len;
-
     rewind(input);
 
     file_data = malloc(file_size == 0 ? 1 : file_size);
@@ -434,6 +381,9 @@ int main(int argc, char *argv[])
     data_start = INITIAL_SEQ + 1;
     base_offset = 0;
     next_offset = 0;
+    pfd.fd = sockfd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
 
     while(base_offset < file_size)
     {
@@ -445,148 +395,278 @@ int main(int argc, char *argv[])
             if(chunk_len > MSS)
                 chunk_len = MSS;
 
-            memset(&header, 0, sizeof(header));
-
-            header.seq_num = data_start + next_offset;
-            header.ack_num = INITIAL_ACK + 1;
-            header.offset_flags = (5 << 12);
-
-            memcpy(buffer + HEADER_SIZE,
-                   file_data + next_offset, chunk_len);
-
-            serialize_packet(buffer, &header);
-
-            if(sendto(sockfd, buffer, HEADER_SIZE + chunk_len, 0,
-                     (struct sockaddr *)&server_addr,
-                     sizeof(server_addr)) < 0)
-            {
-                perror("sendto");
-                                goto cleanup;
-            }
-
-            if(record_packet(header.seq_num) < 0)
-            {
-                fprintf(stderr, "Failed to record packet timer.\n");
-                                goto cleanup;
-            }
-
-            if(DEBUG)
-                printf("Data sent: SEQ=%u LEN=%zu\n",
-                       header.seq_num, chunk_len);
+            if(send_data_packet(sockfd, &server_addr, file_data,
+                               next_offset, chunk_len,
+                               data_start) < 0)
+                goto cleanup;
 
             next_offset += chunk_len;
+
+            if(base_offset == next_offset - chunk_len)
+            {
+                if(clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
+                {
+                    perror("clock_gettime");
+                    goto cleanup;
+                }
+
+                add_ms(&deadline, GBN_TIMEOUT_MS);
+            }
+        }
+
+        remaining_ms = time_remaining_ms(&deadline);
+
+        if(remaining_ms < 0)
+        {
+            perror("clock_gettime");
+            goto cleanup;
+        }
+
+        poll_result = poll(&pfd, 1, remaining_ms);
+
+        if(poll_result < 0)
+        {
+            if(errno == EINTR)
+                continue;
+
+            perror("poll");
+            goto cleanup;
+        }
+
+        if(poll_result == 0)
+        {
+            if(retransmit_window(sockfd, &server_addr, file_data,
+                                 base_offset, next_offset,
+                                 data_start, file_size) < 0)
+                goto cleanup;
+
+            if(clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
+            {
+                perror("clock_gettime");
+                goto cleanup;
+            }
+
+            add_ms(&deadline, GBN_TIMEOUT_MS);
+            continue;
         }
 
         n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
 
         if(n < 0)
         {
+            if(errno == EINTR)
+                continue;
+
             perror("recvfrom");
-                    goto cleanup;
+            goto cleanup;
         }
 
-        if(deserialize_packet(buffer, n, &header) < 0 ||
-           (header.offset_flags & 0x003F) != TCP_ACK)
+        if(deserialize_packet(buffer, n, &header) < 0)
         {
-            printf("Invalid ACK received.\n");
-                    goto cleanup;
+            if(DEBUG)
+                printf("Ignoring invalid ACK packet.\n");
+
+            continue;
+        }
+
+        if(is_duplicate_syn_ack(&header))
+        {
+            if(send_handshake_ack(sockfd, &server_addr) < 0)
+                goto cleanup;
+
+            continue;
+        }
+
+        if((header.offset_flags & 0x003F) != TCP_ACK)
+        {
+            if(DEBUG)
+                printf("Ignoring invalid ACK packet.\n");
+
+            continue;
         }
 
         ack_num = header.ack_num;
 
         if(ack_num <= data_start + base_offset)
+        {
+            if(DEBUG)
+                printf("Duplicate ACK ignored: ACK=%u\n", ack_num);
+
             continue;
+        }
 
         if(ack_num > data_start + next_offset)
         {
-            printf("ACK beyond sent data: %u\n", ack_num);
-                    goto cleanup;
+            if(DEBUG)
+                printf("ACK beyond sent data ignored: %u\n", ack_num);
+
+            continue;
         }
 
-        base_offset = ack_num - data_start;
+        base_offset = (size_t)(ack_num - data_start);
 
         if(DEBUG)
             printf("ACK received: ACK=%u, window base=%zu\n",
                    ack_num, base_offset);
+
+        if(base_offset < next_offset)
+        {
+            if(clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
+            {
+                perror("clock_gettime");
+                goto cleanup;
+            }
+
+            add_ms(&deadline, GBN_TIMEOUT_MS);
+        }
     }
 
-    seq_num = data_start + file_size;
-
+    seq_num = data_start + (uint32_t)file_size;
     free(file_data);
     file_data = NULL;
 
-    if(DEBUG)
-        printf("File transmission complete.\n");
+    if(setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO,
+                  &handshake_timeout, sizeof(handshake_timeout)) < 0)
+    {
+        perror("setsockopt");
+        goto cleanup;
+    }
+
+    if(send_fin_packet(sockfd, &server_addr, seq_num) < 0)
+        goto cleanup;
+
+    for(;;)
+    {
+        n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
+
+        if(n < 0)
+        {
+            if(errno == EINTR)
+                continue;
+
+            if(errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                if(send_fin_packet(sockfd, &server_addr, seq_num) < 0)
+                    goto cleanup;
+
+                continue;
+            }
+
+            perror("recvfrom");
+            goto cleanup;
+        }
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           is_duplicate_syn_ack(&header))
+        {
+            if(send_handshake_ack(sockfd, &server_addr) < 0)
+                goto cleanup;
+
+            continue;
+        }
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           is_handshake_confirmation(&header))
+            continue;
+
+        if(deserialize_packet(buffer, n, &header) < 0)
+        {
+            printf("Invalid ACK packet received.\n");
+            goto cleanup;
+        }
+
+        if((header.offset_flags & 0x003F) == TCP_FIN &&
+           header.seq_num == INITIAL_ACK + 1 &&
+           header.ack_num == seq_num + 1)
+        {
+            server_fin_received = 1;
+            break;
+        }
+
+        if((header.offset_flags & 0x003F) == TCP_ACK &&
+           header.ack_num <= seq_num)
+        {
+            if(DEBUG)
+                printf("Stale data ACK ignored: ACK=%u\n",
+                       header.ack_num);
+
+            continue;
+        }
+
+        if((header.offset_flags & 0x003F) != TCP_ACK ||
+           header.seq_num != INITIAL_ACK + 1 ||
+           header.ack_num != seq_num + 1)
+        {
+            printf("Invalid ACK received.\n");
+            goto cleanup;
+        }
+
+        break;
+    }
+
+    while(!server_fin_received)
+    {
+        n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
+
+        if(n < 0)
+        {
+            if(errno == EINTR)
+                continue;
+
+            if(errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                if(send_fin_packet(sockfd, &server_addr, seq_num) < 0)
+                    goto cleanup;
+
+                continue;
+            }
+
+            perror("recvfrom");
+            goto cleanup;
+        }
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           is_duplicate_syn_ack(&header))
+        {
+            if(send_handshake_ack(sockfd, &server_addr) < 0)
+                goto cleanup;
+
+            continue;
+        }
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           is_handshake_confirmation(&header))
+            continue;
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           (header.offset_flags & 0x003F) == TCP_ACK &&
+           header.ack_num == seq_num + 1)
+        {
+            if(DEBUG)
+                printf("Duplicate FIN ACK ignored.\n");
+            continue;
+        }
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           (header.offset_flags & 0x003F) == TCP_ACK &&
+           header.ack_num <= seq_num)
+            continue;
+
+        if(deserialize_packet(buffer, n, &header) < 0 ||
+           (header.offset_flags & 0x003F) != TCP_FIN ||
+           header.seq_num != INITIAL_ACK + 1)
+        {
+            printf("Invalid FIN received.\n");
+            goto cleanup;
+        }
+
+        break;
+    }
 
     memset(&header, 0, sizeof(header));
-
-    header.seq_num = seq_num;
-    header.ack_num = INITIAL_ACK + 1;
-    header.offset_flags = (5 << 12) | TCP_FIN;
-
-    serialize_packet(buffer, &header);
-
-    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
-              (struct sockaddr *)&server_addr,
-              sizeof(server_addr)) < 0)
-    {
-        perror("sendto");
-        goto cleanup;
-    }
-
-    if(record_packet(header.seq_num) < 0)
-    {
-        goto cleanup;
-    }
-
-    if(DEBUG)
-        printf("FIN sent: SEQ=%u\n", header.seq_num);
-
-    n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
-
-    if(n < 0)
-    {
-        perror("recvfrom");
-        goto cleanup;
-    }
-
-    if(deserialize_packet(buffer, n, &header) < 0 ||
-       (header.offset_flags & 0x003F) != TCP_ACK ||
-       header.ack_num != seq_num + 1)
-    {
-        printf("Invalid ACK received.\n");
-        goto cleanup;
-    }
-
-    if(DEBUG)
-        printf("ACK received: SEQ=%u ACK=%u\n",
-               header.seq_num, header.ack_num);
-
-    n = recvfrom(sockfd, buffer, sizeof(buffer), 0, NULL, NULL);
-
-    if(n < 0)
-    {
-        perror("recvfrom");
-        goto cleanup;
-    }
-
-    if(deserialize_packet(buffer, n, &header) < 0 ||
-       (header.offset_flags & 0x003F) != TCP_FIN ||
-       header.seq_num != INITIAL_ACK + 1)
-    {
-        printf("Invalid FIN received.\n");
-        goto cleanup;
-    }
-
-    if(DEBUG)
-        printf("FIN received: SEQ=%u\n", header.seq_num);
-
-    memset(&header, 0, sizeof(header));
-
     header.seq_num = seq_num + 1;
     header.ack_num = INITIAL_ACK + 2;
     header.offset_flags = (5 << 12) | TCP_ACK;
-
     serialize_packet(buffer, &header);
 
     if(sendto(sockfd, buffer, HEADER_SIZE, 0,
@@ -597,22 +677,10 @@ int main(int argc, char *argv[])
         goto cleanup;
     }
 
-    if(record_packet(header.seq_num) < 0)
-    {
-        goto cleanup;
-    }
-
-    if(DEBUG)
-        printf("Final ACK sent: SEQ=%u ACK=%u\n",
-               header.seq_num, header.ack_num);
-
     printf("Connection closed.\n");
-
-    timer_wait_all();
     status = 0;
 
 cleanup:
-    timer_shutdown();
     free(file_data);
 
     if(input != NULL)

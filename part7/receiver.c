@@ -5,8 +5,133 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <errno.h>
 
 #include "common.h"
+
+
+static ssize_t receive_packet(int sockfd, uint8_t *buffer,
+                              size_t buffer_size,
+                              struct sockaddr *addr,
+                              socklen_t *addrlen)
+{
+    ssize_t n;
+
+    while(1)
+    {
+        n = recvfrom(sockfd, buffer, buffer_size, 0, addr, addrlen);
+
+        if(n >= 0)
+            return n;
+
+        if(errno == EAGAIN || errno == EWOULDBLOCK ||
+           errno == EINTR)
+        {
+            continue;
+        }
+
+        perror("recvfrom");
+        return -1;
+    }
+}
+
+static int send_syn_ack(int sockfd,
+                        const struct sockaddr_in *client_addr,
+                        socklen_t client_len)
+{
+    uint8_t buffer[HEADER_SIZE];
+    tcp_header_t header;
+
+    memset(&header, 0, sizeof(header));
+    header.seq_num = INITIAL_ACK;
+    header.ack_num = INITIAL_SEQ + 1;
+    header.offset_flags = (5 << 12) | TCP_SYN | TCP_ACK;
+
+    serialize_packet(buffer, &header);
+
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (const struct sockaddr *)client_addr,
+              client_len) < 0)
+    {
+        perror("sendto");
+        return -1;
+    }
+
+    if(DEBUG)
+        printf("SYN-ACK sent: SEQ=%u ACK=%u\n",
+               header.seq_num, header.ack_num);
+
+    return 0;
+}
+
+static int send_handshake_confirmation(
+    int sockfd,
+    const struct sockaddr_in *client_addr,
+    socklen_t client_len)
+{
+    uint8_t buffer[HEADER_SIZE];
+    tcp_header_t header;
+
+    memset(&header, 0, sizeof(header));
+    header.seq_num = INITIAL_ACK + 1;
+    header.ack_num = INITIAL_SEQ + 1;
+    header.offset_flags = (5 << 12) | TCP_ACK;
+
+    serialize_packet(buffer, &header);
+
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (const struct sockaddr *)client_addr,
+              client_len) < 0)
+    {
+        perror("sendto");
+        return -1;
+    }
+
+    return 0;
+}
+
+static int send_close_response(int sockfd,
+                               const struct sockaddr_in *client_addr,
+                               socklen_t client_len,
+                               uint32_t expected_seq)
+{
+    uint8_t buffer[HEADER_SIZE];
+    tcp_header_t header;
+
+    memset(&header, 0, sizeof(header));
+    header.seq_num = INITIAL_ACK + 1;
+    header.ack_num = expected_seq + 1;
+    header.offset_flags = (5 << 12) | TCP_ACK;
+    serialize_packet(buffer, &header);
+
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (const struct sockaddr *)client_addr,
+              client_len) < 0)
+    {
+        perror("sendto");
+        return -1;
+    }
+
+    if(DEBUG)
+        printf("ACK sent: SEQ=%u ACK=%u\n",
+               header.seq_num, header.ack_num);
+
+    header.offset_flags = (5 << 12) | TCP_FIN;
+    serialize_packet(buffer, &header);
+
+    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
+              (const struct sockaddr *)client_addr,
+              client_len) < 0)
+    {
+        perror("sendto");
+        return -1;
+    }
+
+    if(DEBUG)
+        printf("FIN sent: SEQ=%u\n", header.seq_num);
+
+    return 0;
+}
 
 int main(int argc, char *argv[])
 {
@@ -14,12 +139,14 @@ int main(int argc, char *argv[])
     FILE *output;
     struct sockaddr_in server_addr;
     struct sockaddr_in client_addr;
+    struct sockaddr_in packet_addr;
     uint8_t buffer[BUFFER_SIZE];
     tcp_header_t header;
     socklen_t client_len;
     ssize_t n;
     size_t payload_len;
     uint32_t expected_seq;
+    socklen_t packet_len;
     struct timeval timeout = {10, 0};
 
     const char *output_name = "received.bin";
@@ -41,8 +168,13 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO,
-               &timeout, sizeof(timeout));
+    if(setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO,
+                  &timeout, sizeof(timeout)) < 0)
+    {
+        perror("setsockopt");
+        close(sockfd);
+        return 1;
+    }
 
     memset(&server_addr, 0, sizeof(server_addr));
 
@@ -61,12 +193,12 @@ int main(int argc, char *argv[])
     printf("Receiver listening on UDP port %d.\n", PORT);
     client_len = sizeof(client_addr);
 
-    n = recvfrom(sockfd, buffer, sizeof(buffer), 0,
-                 (struct sockaddr *)&client_addr, &client_len);
+    n = receive_packet(sockfd, buffer, sizeof(buffer),
+                      (struct sockaddr *)&client_addr,
+                      &client_len);
 
     if(n < 0)
     {
-        perror("recvfrom");
         close(sockfd);
         return 1;
     }
@@ -83,52 +215,84 @@ int main(int argc, char *argv[])
     if(DEBUG)
         printf("SYN received: SEQ=%u\n", header.seq_num);
 
-    memset(&header, 0, sizeof(header));
-
-    header.seq_num = INITIAL_ACK;
-    header.ack_num = INITIAL_SEQ + 1;
-    header.offset_flags = (5 << 12) | TCP_SYN | TCP_ACK;
-
-    serialize_packet(buffer, &header);
-
-    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
-              (struct sockaddr *)&client_addr,
-              client_len) < 0)
+    if(send_syn_ack(sockfd, &client_addr, client_len) < 0)
     {
-        perror("sendto");
         close(sockfd);
         return 1;
     }
 
-    if(DEBUG)
-        printf("SYN-ACK sent: SEQ=%u ACK=%u\n",
-                header.seq_num, header.ack_num);
-
-    client_len = sizeof(client_addr);
-
-    n = recvfrom(sockfd, buffer, sizeof(buffer), 0,
-                 (struct sockaddr *)&client_addr, &client_len);
-
-    if(n < 0)
+    for(;;)
     {
-        perror("recvfrom");
-        close(sockfd);
-        return 1;
-    }
+        packet_len = sizeof(packet_addr);
+        n = recvfrom(sockfd, buffer, sizeof(buffer), 0,
+                     (struct sockaddr *)&packet_addr, &packet_len);
 
-    if(deserialize_packet(buffer, n, &header) < 0 ||
-       (header.offset_flags & 0x003F) != TCP_ACK ||
-       header.seq_num != INITIAL_SEQ + 1 ||
-       header.ack_num != INITIAL_ACK + 1)
-    {
-        printf("Invalid handshake ACK received.\n");
-        close(sockfd);
-        return 1;
+        if(n < 0)
+        {
+            if(errno == EINTR)
+                continue;
+
+            if(errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                if(send_syn_ack(sockfd, &client_addr, client_len) < 0)
+                {
+                    close(sockfd);
+                    return 1;
+                }
+
+                continue;
+            }
+
+            perror("recvfrom");
+            close(sockfd);
+            return 1;
+        }
+
+        if(packet_addr.sin_addr.s_addr != client_addr.sin_addr.s_addr ||
+           packet_addr.sin_port != client_addr.sin_port)
+            continue;
+
+        if(deserialize_packet(buffer, n, &header) < 0)
+        {
+            if(DEBUG)
+                printf("Ignoring invalid handshake packet.\n");
+            continue;
+        }
+
+        if((header.offset_flags & 0x003F) == TCP_ACK &&
+           header.seq_num == INITIAL_SEQ + 1 &&
+           header.ack_num == INITIAL_ACK + 1)
+            break;
+
+        if((header.offset_flags & 0x003F) == TCP_SYN &&
+           header.seq_num == INITIAL_SEQ)
+        {
+            if(DEBUG)
+                printf("Duplicate SYN received; retransmitting SYN-ACK.\n");
+
+            if(send_syn_ack(sockfd, &client_addr, client_len) < 0)
+            {
+                close(sockfd);
+                return 1;
+            }
+
+            continue;
+        }
+
+        if(DEBUG)
+            printf("Ignoring invalid handshake packet.\n");
     }
 
     if(DEBUG)
         printf("ACK received: SEQ=%u ACK=%u\n",
-           header.seq_num, header.ack_num);
+               header.seq_num, header.ack_num);
+
+    if(send_handshake_confirmation(sockfd, &client_addr,
+                                   client_len) < 0)
+    {
+        close(sockfd);
+        return 1;
+    }
 
     printf("Connection established.\n");
 
@@ -147,12 +311,12 @@ int main(int argc, char *argv[])
     {
         client_len = sizeof(client_addr);
 
-        n = recvfrom(sockfd, buffer, sizeof(buffer), 0,
-                     (struct sockaddr *)&client_addr, &client_len);
+        n = receive_packet(sockfd, buffer, sizeof(buffer),
+                           (struct sockaddr *)&client_addr,
+                           &client_len);
 
         if(n < 0)
         {
-            perror("recvfrom");
             fclose(output);
             close(sockfd);
             return 1;
@@ -166,70 +330,83 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        if((header.offset_flags & 0x003F) == TCP_FIN)
+        if((header.offset_flags & 0x003F) == TCP_ACK &&
+           header.seq_num == INITIAL_SEQ + 1 &&
+           header.ack_num == INITIAL_ACK + 1)
         {
-            if(header.seq_num != expected_seq)
+            if(send_handshake_confirmation(sockfd, &client_addr,
+                                           client_len) < 0)
             {
-                printf("Unexpected FIN sequence number.\n");
                 fclose(output);
                 close(sockfd);
                 return 1;
             }
 
+            continue;
+        }
+
+        if((header.offset_flags & 0x003F) == TCP_FIN)
+        {
+            if(header.seq_num != expected_seq)
+            {
+                if(DEBUG)
+                    printf("Unexpected FIN SEQ=%u; expected %u\n",
+                           header.seq_num, expected_seq);
+                continue;
+            }
+
             if(DEBUG)
                 printf("FIN received: SEQ=%u\n", header.seq_num);
+
             break;
         }
 
         if((header.offset_flags & 0x003F) != 0)
         {
-            printf("Unexpected packet flags.\n");
-            fclose(output);
-            close(sockfd);
-            return 1;
+            if(DEBUG)
+                printf("Unexpected packet flags: 0x%04x\n",
+                       header.offset_flags & 0x003F);
+            continue;
         }
 
         if((size_t)n < HEADER_SIZE)
         {
-            printf("Invalid data packet length.\n");
-            fclose(output);
-            close(sockfd);
-            return 1;
-        }
-
-        if(header.seq_num != expected_seq)
-        {
-            printf("Unexpected SEQ=%u; expected %u\n",
-                   header.seq_num, expected_seq);
-            fclose(output);
-            close(sockfd);
-            return 1;
+            if(DEBUG)
+                printf("Invalid data packet length.\n");
+            continue;
         }
 
         payload_len = (size_t)n - HEADER_SIZE;
 
         if(payload_len == 0)
         {
-            printf("Empty data packet received.\n");
-            fclose(output);
-            close(sockfd);
-            return 1;
+            if(DEBUG)
+                printf("Empty data packet received.\n");
+            continue;
         }
 
-        if(fwrite(buffer + HEADER_SIZE, 1, payload_len,
-                  output) != payload_len)
+        if(header.seq_num == expected_seq)
         {
-            perror("fwrite");
-            fclose(output);
-            close(sockfd);
-            return 1;
+            if(fwrite(buffer + HEADER_SIZE, 1, payload_len,
+                      output) != payload_len)
+            {
+                perror("fwrite");
+                fclose(output);
+                close(sockfd);
+                return 1;
+            }
+
+            if(DEBUG)
+                printf("Data received: SEQ=%u LEN=%zu\n",
+                       header.seq_num, payload_len);
+
+            expected_seq += (uint32_t)payload_len;
         }
-
-        if(DEBUG)
-            printf("Data received: SEQ=%u LEN=%zu\n",
-                   header.seq_num, payload_len);
-
-        expected_seq += payload_len;
+        else if(DEBUG)
+        {
+            printf("Discarding SEQ=%u; expected %u\n",
+                   header.seq_num, expected_seq);
+        }
 
         memset(&header, 0, sizeof(header));
 
@@ -248,6 +425,7 @@ int main(int argc, char *argv[])
             close(sockfd);
             return 1;
         }
+
         if(DEBUG)
             printf("ACK sent: ACK=%u\n", header.ack_num);
     }
@@ -262,66 +440,69 @@ int main(int argc, char *argv[])
     if(DEBUG)
         printf("File saved as %s\n", output_name);
 
-    memset(&header, 0, sizeof(header));
-
-    header.seq_num = INITIAL_ACK + 1;
-    header.ack_num = expected_seq + 1;
-    header.offset_flags = (5 << 12) | TCP_ACK;
-
-    serialize_packet(buffer, &header);
-
-    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
-              (struct sockaddr *)&client_addr,
-              client_len) < 0)
+    if(send_close_response(sockfd, &client_addr,
+                           client_len, expected_seq) < 0)
     {
-        perror("sendto");
-        close(sockfd);
-        return 1;
-    }
-    if(DEBUG)
-        printf("ACK sent: SEQ=%u ACK=%u\n",
-                header.seq_num, header.ack_num);
-
-    memset(&header, 0, sizeof(header));
-
-    header.seq_num = INITIAL_ACK + 1;
-    header.ack_num = expected_seq + 1;
-    header.offset_flags = (5 << 12) | TCP_FIN;
-
-    serialize_packet(buffer, &header);
-
-    if(sendto(sockfd, buffer, HEADER_SIZE, 0,
-              (struct sockaddr *)&client_addr,
-              client_len) < 0)
-    {
-        perror("sendto");
         close(sockfd);
         return 1;
     }
 
-    if(DEBUG)
-        printf("FIN sent: SEQ=%u\n", header.seq_num);
-
-    client_len = sizeof(client_addr);
-
-    n = recvfrom(sockfd, buffer, sizeof(buffer), 0,
-                 (struct sockaddr *)&client_addr, &client_len);
-
-    if(n < 0)
+    for(;;)
     {
-        perror("recvfrom");
-        close(sockfd);
-        return 1;
-    }
+        client_len = sizeof(client_addr);
 
-    if(deserialize_packet(buffer, n, &header) < 0 ||
-       (header.offset_flags & 0x003F) != TCP_ACK ||
-       header.seq_num != expected_seq + 1 ||
-       header.ack_num != INITIAL_ACK + 2)
-    {
-        printf("Invalid final ACK received.\n");
-        close(sockfd);
-        return 1;
+        n = receive_packet(sockfd, buffer, sizeof(buffer),
+                           (struct sockaddr *)&client_addr,
+                           &client_len);
+
+        if(n < 0)
+        {
+            close(sockfd);
+            return 1;
+        }
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           (header.offset_flags & 0x003F) == TCP_ACK &&
+           header.seq_num == INITIAL_SEQ + 1 &&
+           header.ack_num == INITIAL_ACK + 1)
+        {
+            if(send_handshake_confirmation(sockfd, &client_addr,
+                                           client_len) < 0)
+            {
+                close(sockfd);
+                return 1;
+            }
+
+            if(DEBUG)
+                printf("Ignoring duplicate handshake ACK.\n");
+            continue;
+        }
+
+        if(deserialize_packet(buffer, n, &header) == 0 &&
+           (header.offset_flags & 0x003F) == TCP_FIN &&
+           header.seq_num == expected_seq)
+        {
+            if(send_close_response(sockfd, &client_addr,
+                                   client_len, expected_seq) < 0)
+            {
+                close(sockfd);
+                return 1;
+            }
+
+            continue;
+        }
+
+        if(deserialize_packet(buffer, n, &header) < 0 ||
+           (header.offset_flags & 0x003F) != TCP_ACK ||
+           header.seq_num != expected_seq + 1 ||
+           header.ack_num != INITIAL_ACK + 2)
+        {
+            printf("Invalid final ACK received.\n");
+            close(sockfd);
+            return 1;
+        }
+
+        break;
     }
 
     if(DEBUG)
